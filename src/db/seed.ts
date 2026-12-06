@@ -1,19 +1,22 @@
 /**
  * Seed MarketingKu Tahap 1 ke Neon.
  * Jalankan:  npx drizzle-kit migrate && npm run db:seed
- * Membutuhkan DATABASE_URL di .env.local. TIDAK memakai drizzle-kit push --force.
+ * Membutuhkan DATABASE_URL: lokal dari .env.local, di Vercel dari
+ * Environment Variables (langsung jadi process.env, tanpa file).
+ * TIDAK memakai drizzle-kit push --force.
  * Catatan: drizzle-kit migrate kadang keluar kode 0 tanpa membuat tabel
  * (driver HTTP). Setelah migrate, periksa tabel benar-benar ada di Neon;
  * kalau belum, terapkan migrasi manual lewat HTTP driver + baris jurnal.
  */
-import "dotenv/config";
+import * as dotenv from "dotenv";
+dotenv.config({ path: ".env.local" });
 import { eq } from "drizzle-orm";
 import { db } from "./index";
 import * as schema from "./schema";
 import * as seed from "@/lib/seed-data";
 
 async function main() {
-  if (!db) throw new Error("DATABASE_URL belum diisi di .env.local");
+  if (!db) throw new Error("DATABASE_URL belum diisi");
 
   // Data master: wilayah, tahap pipeline, alasan, template, kanal.
   const regionIds = new Map<string, number>();
