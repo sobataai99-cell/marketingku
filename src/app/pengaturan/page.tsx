@@ -23,6 +23,7 @@ export default async function PengaturanPage() {
       />
 
       <div className="grid gap-4 lg:grid-cols-2">
+        <div id="pengguna" className="scroll-mt-24">
         <Card>
           <h2 className="mb-3 text-lg font-bold">Pengguna &amp; hak akses (5 peran)</h2>
           <div className="overflow-x-auto">
@@ -59,8 +60,10 @@ export default async function PengaturanPage() {
             akun bersama, supaya jejak auditnya bermakna. Login sederhana menyusul bersama keputusan perusahaan pertama.
           </p>
         </Card>
+        </div>
 
         <div className="space-y-4">
+          <div id="data-master" className="scroll-mt-24">
           <Card>
             <h2 className="mb-3 text-lg font-bold">Tahap pipeline</h2>
             <ul className="space-y-1 text-sm">
@@ -84,7 +87,9 @@ export default async function PengaturanPage() {
               ))}
             </ul>
           </Card>
+          </div>
 
+          <div id="kanal-template" className="scroll-mt-24">
           <Card>
             <h2 className="mb-3 text-lg font-bold">Kanal / sumber lead</h2>
             <ul className="flex flex-wrap gap-2 text-sm">
@@ -104,7 +109,9 @@ export default async function PengaturanPage() {
               ))}
             </ul>
           </Card>
+          </div>
 
+          <div id="tambah-master" className="scroll-mt-24">
           <Card>
             <h2 className="mb-3 text-lg font-bold">Tambah data master</h2>
             <form action={addMasterAction} className="grid gap-3">
@@ -143,6 +150,7 @@ export default async function PengaturanPage() {
               terjadwal) masuk Tahap 2 — aturannya nanti dinyalakan / dimatikan dari halaman ini.
             </p>
           </Card>
+          </div>
         </div>
       </div>
     </div>
