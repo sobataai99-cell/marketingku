@@ -20,7 +20,7 @@ export default async function LaporanPage() {
   for (const l of leads) {
     const r = kanalRows.get(l.channel) ?? { leads: 0, closing: 0, nilai: 0, biaya: 0 };
     r.leads++;
-    if (l.stage === "menang") { r.closing++; r.nilai += l.estValue; }
+    if (l.stage === "menang") { r.closing++; r.nilai += l.closingValue; }
     kanalRows.set(l.channel, r);
   }
   for (const c of campaigns) {

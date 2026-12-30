@@ -7,6 +7,7 @@ import * as schema from "./schema";
 // (src/lib/seed-data.ts) sehingga `npm run build` tetap berhasil tanpa Neon.
 const url = process.env.DATABASE_URL;
 
-export const db = url ? drizzle(neon(url), { schema }) : null;
+export const sqlClient = url ? neon(url) : null;
+export const db = sqlClient ? drizzle(sqlClient, { schema }) : null;
 export const hasDb = Boolean(url);
 export { schema };

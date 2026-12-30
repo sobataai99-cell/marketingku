@@ -1,4 +1,5 @@
-import { loadChannels, loadMasters, loadUsers } from "@/lib/data";
+import { loadAuditLogs, loadChannels, loadMasters, loadUsers } from "@/lib/data";
+import { rupiah } from "@/lib/format";
 import { Card, PageTitle, inputCls, labelCls, SubmitButton } from "@/components/ui";
 import { addMasterAction } from "@/app/actions";
 
@@ -13,7 +14,7 @@ const ROLES: { role: string; boleh: string; tidak: string }[] = [
 ];
 
 export default async function PengaturanPage() {
-  const [channels, masters, users] = await Promise.all([loadChannels(), loadMasters(), loadUsers()]);
+  const [channels, masters, users, auditLogs] = await Promise.all([loadChannels(), loadMasters(), loadUsers(), loadAuditLogs()]);
 
   return (
     <div>
@@ -152,6 +153,45 @@ export default async function PengaturanPage() {
           </Card>
           </div>
         </div>
+      </div>
+
+      <div id="audit-log" className="mt-4 scroll-mt-24">
+        <Card>
+          <h2 className="mb-3 text-lg font-bold">Audit Log — perubahan tahap &amp; pembalikan/koreksi</h2>
+          {auditLogs.length === 0 && (
+            <p className="text-sm text-slate-500">Belum ada catatan. Setiap perubahan tahap, pembalikan closing, koreksi biaya, dan penghentian kampanye tercatat di sini: siapa, kapan, alasan, dan nilai yang berbalik.</p>
+          )}
+          {auditLogs.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead>
+                  <tr className="border-b border-slate-200 text-left text-xs text-slate-500 uppercase">
+                    <th className="py-2 pr-2">Waktu</th>
+                    <th className="py-2 pr-2">Dokumen</th>
+                    <th className="py-2 pr-2">Kejadian</th>
+                    <th className="py-2 pr-2">Dari → Ke</th>
+                    <th className="py-2 pr-2">Nilai</th>
+                    <th className="py-2 pr-2">Pelaku</th>
+                    <th className="py-2">Alasan</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((a) => (
+                    <tr key={a.id} className="border-b border-slate-100 last:border-0">
+                      <td className="py-2 pr-2 whitespace-nowrap">{a.waktu}</td>
+                      <td className="py-2 pr-2 font-semibold">{a.entity} #{a.entityId}</td>
+                      <td className="py-2 pr-2">{a.action}</td>
+                      <td className="py-2 pr-2">{a.fromValue || "—"} → {a.toValue || "—"}</td>
+                      <td className="py-2 pr-2">{a.amount ? rupiah(Math.abs(a.amount)) : "—"}</td>
+                      <td className="py-2 pr-2">{a.actor || "—"}</td>
+                      <td className="py-2">{a.reason || a.detail || "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
       </div>
     </div>
   );

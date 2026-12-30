@@ -74,7 +74,7 @@ export const campaigns = pgTable("campaigns", {
   targetLeads: integer("target_leads").notNull().default(0),
   targetClosings: integer("target_closings").notNull().default(0),
   targetValue: integer("target_value").notNull().default(0), // rupiah
-  status: text("status").notNull().default("berjalan"), // berjalan | selesai | draf
+  status: text("status").notNull().default("berjalan"), // berjalan | selesai | draf | dihentikan (history tetap terbaca)
   isExample: boolean("is_example").notNull().default(false),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
@@ -87,8 +87,13 @@ export const campaignExpenses = pgTable("campaign_expenses", {
     .references(() => campaigns.id),
   kind: text("kind").notNull(), // iklan | cetak | event | lain
   note: text("note").notNull().default(""),
-  amount: integer("amount").notNull(), // rupiah
+  amount: integer("amount").notNull(), // rupiah; dokumen koreksi bernilai negatif
   date: text("date").notNull().default(""), // YYYY-MM-DD
+  // Dokumen koreksi biaya (standar pembalikan): baris koreksi menunjuk
+  // baris asal dan menyimpan snapshot nilai asal saat dikoreksi, supaya
+  // batas kumulatif tetap terbaca walau data lain berubah.
+  correctionOfId: integer("correction_of_id"),
+  snapshotAmount: integer("snapshot_amount"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
 
@@ -172,6 +177,9 @@ export const quotes = pgTable("quotes", {
   amount: integer("amount").notNull().default(0), // rupiah
   detail: text("detail").notNull().default(""),
   status: text("status").notNull().default("draf"), // draf | dikirim | disetujui | ditolak
+  // Snapshot nilai peluang sebelum penawaran ini disetujui. Bila penawaran
+  // yang sudah disetujui kemudian ditolak, nilai peluang kembali ke sini.
+  prevValue: integer("prev_value"),
   date: text("date").notNull().default(""), // YYYY-MM-DD
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
@@ -250,4 +258,25 @@ export const messageTemplates = pgTable("message_templates", {
   channel: text("channel").notNull().default("wa"), // wa | email
   body: text("body").notNull(),
   active: boolean("active").notNull().default(true),
+});
+
+/**
+ * Audit log perubahan tahap & pembalikan/koreksi (standar pembalikan
+ * transaksi): siapa, kapan sampai jam, alasan, dari → ke, nilai yang
+ * dibalik (snapshot). idempotencyKey mencegah klik dobel membuat dua
+ * dokumen pembalik.
+ */
+export const auditLogs = pgTable("audit_logs", {
+  id: serial("id").primaryKey(),
+  entity: text("entity").notNull(), // lead | peluang | penawaran | kampanye | biaya
+  entityId: integer("entity_id").notNull(),
+  action: text("action").notNull(), // tahap-berubah | pembalikan-tahap | koreksi-biaya | kampanye-dihentikan | ...
+  fromValue: text("from_value").notNull().default(""),
+  toValue: text("to_value").notNull().default(""),
+  amount: integer("amount").notNull().default(0), // nilai yang dibalik/dikoreksi (snapshot, rupiah)
+  reason: text("reason").notNull().default(""),
+  actor: text("actor").notNull().default(""), // nama pelaku (snapshot; belum ada login)
+  detail: text("detail").notNull().default(""),
+  idempotencyKey: text("idempotency_key"),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
 });

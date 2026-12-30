@@ -37,8 +37,8 @@ export default async function KampanyePage() {
                 </Link>
                 <p className="text-sm text-slate-500">{c.goal}</p>
               </div>
-              <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${c.status === "berjalan" ? "bg-emerald-100 text-emerald-900" : "bg-slate-200 text-slate-600"}`}>
-                {c.status === "berjalan" ? "Berjalan" : "Selesai"}
+              <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-bold ${c.status === "berjalan" ? "bg-emerald-100 text-emerald-900" : c.status === "dihentikan" ? "bg-red-100 text-red-800" : "bg-slate-200 text-slate-600"}`}>
+                {c.status === "berjalan" ? "Berjalan" : c.status === "dihentikan" ? "DIHENTIKAN" : c.status === "draf" ? "Draf" : "Selesai"}
               </span>
             </div>
             <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-sm">

@@ -1,5 +1,7 @@
-import { asc } from "drizzle-orm";
+import { asc, desc } from "drizzle-orm";
 import { db } from "@/db";
+import { ensureReversalSchema } from "@/db/ensure";
+import { campaignStats, closingValueForLead, correctedTotalFor } from "./reversal";
 import * as schema from "@/db/schema";
 import * as seed from "./seed-data";
 import { daysSince, todayIso } from "./format";
@@ -35,13 +37,27 @@ export type CampaignView = {
   startDate: string; endDate: string; budget: number; targetLeads: number;
   targetClosings: number; targetValue: number; status: string;
   spent: number; leadCount: number; closingCount: number; closingValue: number;
+  roas: number; // closingValue / spent (0 bila belum ada biaya)
+};
+
+export type ExpenseView = {
+  id: number; kind: string; note: string; amount: number; date: string;
+  correctionOfId: number | null; snapshotAmount: number | null;
+  correctedTotal: number; // untuk baris asal: total koreksi yang sudah tercatat
+  remaining: number; // sisa yang masih boleh dikoreksi
+};
+
+export type AuditView = {
+  id: number; entity: string; entityId: number; action: string;
+  fromValue: string; toValue: string; amount: number;
+  reason: string; actor: string; detail: string; waktu: string;
 };
 
 export type LeadView = {
   id: number; contactId: number; contactName: string; company: string; wa: string;
   email: string; region: string; interest: string; channel: string; campaign: string;
   entry: string; stage: Stage; score: Score; owner: string; ownerId: number;
-  need: string; estQty: number; estValue: number; enteredAt: string;
+  need: string; estQty: number; estValue: number; closingValue: number; enteredAt: string;
   firstContactAt: string; daysWaiting: number | null; interactionCount: number;
   lastInteraction: string; hasOpportunity: boolean;
 };
@@ -82,16 +98,20 @@ function seedUsers(): UserView[] {
 }
 
 function seedCampaigns(): CampaignView[] {
+  const leads = seedLeads();
+  const opps = seedOpportunities();
   return seed.CAMPAIGNS.map((c, i) => {
-    const spent = seed.EXPENSES.filter((e) => e.campaign === c.name).reduce((s, e) => s + e.amount, 0);
-    const campLeads = seed.LEADS.filter((l) => l.campaign === c.name);
-    const won = campLeads.filter((l) => l.stage === "menang");
+    const stats = campaignStats(
+      i + 1,
+      leads.map((l) => ({ id: l.id, stage: l.stage, estValue: l.estValue, campaignId: l.campaign === c.name ? i + 1 : null })),
+      opps,
+      seed.EXPENSES.filter((e) => e.campaign === c.name),
+    );
     return {
       id: i + 1, name: c.name, goal: c.goal, channels: c.channels, code: c.code,
       startDate: c.startDate, endDate: c.endDate, budget: c.budget,
       targetLeads: c.targetLeads, targetClosings: c.targetClosings, targetValue: c.targetValue,
-      status: c.status, spent, leadCount: campLeads.length, closingCount: won.length,
-      closingValue: won.reduce((s, l) => s + l.estValue, 0),
+      status: c.status, ...stats,
     };
   });
 }
@@ -107,7 +127,15 @@ function seedLeads(): LeadView[] {
       email: c.email, region: c.region, interest: c.interest, channel: l.channel,
       campaign: l.campaign, entry: l.entry, stage: l.stage, score: l.score,
       owner: l.owner, ownerId: seedUsers().find((u) => u.name === l.owner)?.id ?? 0,
-      need: l.need, estQty: l.estQty, estValue: l.estValue, enteredAt: l.enteredAt,
+      need: l.need, estQty: l.estQty, estValue: l.estValue,
+      closingValue: closingValueForLead(
+        { id: i + 1, stage: l.stage, estValue: l.estValue },
+        seed.OPPORTUNITIES.map((o) => ({
+          leadId: seed.LEADS.findIndex((x) => x.contact === o.leadContact) + 1,
+          stage: o.stage, value: o.value,
+        })).filter((o) => o.leadId > 0),
+      ),
+      enteredAt: l.enteredAt,
       firstContactAt: l.firstContactAt,
       daysWaiting: l.firstContactAt ? null : daysSince(l.enteredAt),
       interactionCount: ints.length,
@@ -223,34 +251,43 @@ export async function loadUsers(): Promise<UserView[]> {
 
 export async function loadCampaigns(): Promise<CampaignView[]> {
   if (!db) return seedCampaigns();
-  const [rows, expenses, leads] = await Promise.all([
+  await ensureReversalSchema();
+  const [rows, expenses, leads, opps] = await Promise.all([
     db.select().from(schema.campaigns).orderBy(asc(schema.campaigns.id)),
     db.select().from(schema.campaignExpenses),
     db.select().from(schema.leads),
+    db.select().from(schema.salesOpportunities),
   ]);
-  return rows.map((c) => {
-    const campLeads = leads.filter((l) => l.campaignId === c.id);
-    const won = campLeads.filter((l) => l.stage === "menang");
-    return {
-      id: c.id, name: c.name, goal: c.goal, channels: c.channelIds, code: c.code,
-      startDate: c.startDate, endDate: c.endDate, budget: c.budget,
-      targetLeads: c.targetLeads, targetClosings: c.targetClosings, targetValue: c.targetValue,
-      status: c.status,
-      spent: expenses.filter((e) => e.campaignId === c.id).reduce((s, e) => s + e.amount, 0),
-      leadCount: campLeads.length, closingCount: won.length,
-      closingValue: won.reduce((s, l) => s + l.estValue, 0),
-    };
-  });
+  return rows.map((c) => ({
+    id: c.id, name: c.name, goal: c.goal, channels: c.channelIds, code: c.code,
+    startDate: c.startDate, endDate: c.endDate, budget: c.budget,
+    targetLeads: c.targetLeads, targetClosings: c.targetClosings, targetValue: c.targetValue,
+    status: c.status,
+    ...campaignStats(c.id, leads, opps, expenses.filter((e) => e.campaignId === c.id)),
+  }));
 }
 
-export async function loadCampaignExpenses(campaignId: number) {
+export async function loadCampaignExpenses(campaignId: number): Promise<ExpenseView[]> {
   if (!db) {
     const camp = seed.CAMPAIGNS[campaignId - 1];
     if (!camp) return [];
-    return seed.EXPENSES.filter((e) => e.campaign === camp.name).map((e, i) => ({ id: i + 1, kind: e.kind, note: e.note, amount: e.amount, date: e.date }));
+    return seed.EXPENSES.filter((e) => e.campaign === camp.name).map((e, i) => ({
+      id: i + 1, kind: e.kind, note: e.note, amount: e.amount, date: e.date,
+      correctionOfId: null, snapshotAmount: null, correctedTotal: 0, remaining: e.amount,
+    }));
   }
-  const rows = await db.select().from(schema.campaignExpenses).orderBy(asc(schema.campaignExpenses.date));
-  return rows.filter((r) => r.campaignId === campaignId).map((r) => ({ id: r.id, kind: r.kind, note: r.note, amount: r.amount, date: r.date }));
+  await ensureReversalSchema();
+  const rows = await db.select().from(schema.campaignExpenses).orderBy(asc(schema.campaignExpenses.id));
+  const mine = rows.filter((r) => r.campaignId === campaignId);
+  return mine.map((r) => {
+    const correctedTotal = r.kind === "koreksi" ? 0 : correctedTotalFor(r.id, mine);
+    return {
+      id: r.id, kind: r.kind, note: r.note, amount: r.amount, date: r.date,
+      correctionOfId: r.correctionOfId, snapshotAmount: r.snapshotAmount,
+      correctedTotal,
+      remaining: r.kind === "koreksi" ? 0 : r.amount - correctedTotal,
+    };
+  });
 }
 
 export async function loadLeads(): Promise<LeadView[]> {
@@ -274,7 +311,8 @@ export async function loadLeads(): Promise<LeadView[]> {
       campaign: campaigns.find((x) => x.id === l.campaignId)?.name ?? "",
       entry: l.entry, stage: l.stage as Stage, score: l.score as Score,
       owner: users.find((u) => u.id === l.ownerId)?.name ?? "—", ownerId: l.ownerId ?? 0,
-      need: l.need, estQty: l.estQty, estValue: l.estValue, enteredAt: l.enteredAt,
+      need: l.need, estQty: l.estQty, estValue: l.estValue,
+      closingValue: closingValueForLead(l, opps), enteredAt: l.enteredAt,
       firstContactAt: l.firstContactAt,
       daysWaiting: l.firstContactAt ? null : daysSince(l.enteredAt),
       interactionCount: ints.length,
@@ -351,6 +389,7 @@ export async function loadOpportunities(): Promise<OpportunityView[]> {
 
 export async function loadQuotes(): Promise<QuoteView[]> {
   if (!db) return seedQuotes();
+  await ensureReversalSchema();
   const [rows, opps, leads] = await Promise.all([
     db.select().from(schema.quotes).orderBy(asc(schema.quotes.id)),
     loadOpportunities(), loadLeads(),
@@ -406,6 +445,25 @@ export async function loadMasters(): Promise<MasterView> {
     regions: regions.map((r) => ({ id: r.id, name: r.name })),
     templates: templates.map((t) => ({ id: t.id, name: t.name, channel: t.channel, body: t.body })),
   };
+}
+
+/** Audit log perubahan tahap & pembalikan/koreksi, terbaru dulu. */
+export async function loadAuditLogs(): Promise<AuditView[]> {
+  if (!db) return [];
+  await ensureReversalSchema();
+  try {
+    const rows = await db.select().from(schema.auditLogs).orderBy(desc(schema.auditLogs.id)).limit(300);
+    return rows.map((r) => ({
+      id: r.id, entity: r.entity, entityId: r.entityId, action: r.action,
+      fromValue: r.fromValue, toValue: r.toValue, amount: r.amount,
+      reason: r.reason, actor: r.actor, detail: r.detail,
+      waktu: r.createdAt
+        ? new Date(r.createdAt).toLocaleString("id-ID", { timeZone: "Asia/Jakarta", dateStyle: "medium", timeStyle: "short" })
+        : "",
+    }));
+  } catch {
+    return [];
+  }
 }
 
 /** Corong konversi bulan berjalan (untuk dashboard & laporan). */

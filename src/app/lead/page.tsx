@@ -35,7 +35,7 @@ export default async function LeadPage({
       <div className="mb-5 grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatCard tone="blue" label="Semua lead" value={leads.length} sub={`${leads.filter((l) => l.score === "panas").length} panas • ${leads.filter((l) => l.score === "hangat").length} hangat • ${leads.filter((l) => l.score === "dingin").length} dingin`} />
         <StatCard tone="red" label="Belum dihubungi" value={belumDihubungi.length} sub="Aturan emas: hubungi paling lambat besok" />
-        <StatCard tone="green" label="Sudah closing" value={leads.filter((l) => l.stage === "menang").length} sub={`Nilai ${rupiah(leads.filter((l) => l.stage === "menang").reduce((s, l) => s + l.estValue, 0))}`} />
+        <StatCard tone="green" label="Sudah closing" value={leads.filter((l) => l.stage === "menang").length} sub={`Nilai ${rupiah(leads.filter((l) => l.stage === "menang").reduce((s, l) => s + l.closingValue, 0))}`} />
         <StatCard tone="orange" label="Perkiraan nilai lead" value={rupiah(leads.filter((l) => l.stage !== "menang" && l.stage !== "kalah").reduce((s, l) => s + l.estValue, 0))} sub="Lead aktif yang belum closing" />
       </div>
 

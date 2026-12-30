@@ -1,9 +1,10 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { loadLeadDetail, loadMasters, loadOpportunities, loadQuotes } from "@/lib/data";
+import { loadAuditLogs, loadLeadDetail, loadMasters, loadOpportunities, loadQuotes, loadUsers } from "@/lib/data";
+import { ActorReasonFields, AuditHistory, ReversalModal } from "@/components/ReversalModal";
 import { Card, PageTitle, StageBadge, inputCls, labelCls, SubmitButton } from "@/components/ui";
 import { formatDate, rupiah } from "@/lib/format";
-import { addQuoteAction, updateOpportunityAction, updateQuoteStatusAction } from "@/app/actions";
+import { addQuoteAction, updateOpportunity, updateOpportunityAction, updateQuoteStatus, updateQuoteStatusAction } from "@/app/actions";
 
 export const dynamic = "force-dynamic";
 
@@ -17,13 +18,18 @@ const QUOTE_STATUS_LABEL: Record<string, string> = {
 export default async function OpportunityDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const oppId = Number(id);
-  const [opps, quotes, masters] = await Promise.all([
-    loadOpportunities(), loadQuotes(), loadMasters(),
+  const [opps, quotes, masters, users, auditLogs] = await Promise.all([
+    loadOpportunities(), loadQuotes(), loadMasters(), loadUsers(), loadAuditLogs(),
   ]);
   const opp = opps.find((o) => o.id === oppId);
   if (!opp) notFound();
   const oppQuotes = quotes.filter((q) => q.opportunityId === oppId);
   const detail = await loadLeadDetail(opp.leadId);
+  const oppAudit = auditLogs.filter(
+    (a) =>
+      (a.entity === "peluang" && a.entityId === opp.id) ||
+      (a.entity === "penawaran" && oppQuotes.some((q) => q.id === a.entityId)),
+  );
 
   return (
     <div>
@@ -57,6 +63,43 @@ export default async function OpportunityDetailPage({ params }: { params: Promis
               </Link>
             </p>
           )}
+          {(opp.stage === "menang" || opp.stage === "kalah") && (
+            <div className="mt-3 border-t border-slate-100 pt-3">
+              <ReversalModal
+                title={opp.stage === "menang" ? "Koreksi closing — buka lagi / jadikan kalah" : "Koreksi — buka lagi peluang kalah"}
+                buttonLabel="Koreksi / Buka lagi"
+                action={updateOpportunity}
+                hidden={{ opportunityId: opp.id, value: opp.value, estCloseDate: opp.estCloseDate }}
+                summary={
+                  opp.stage === "menang" ? (
+                    <>Yang berbalik satu kali: closing sales −{rupiah(opp.value)}, counter menang &amp; omzet kampanye berkurang, target &amp; ROAS menyesuaikan. Tahap lead ikut dibuka lagi. History tetap terbaca.</>
+                  ) : (
+                    <>Peluang dibuka lagi ke pipeline dan tahap lead ikut kembali aktif. History kalah tetap terbaca di audit log.</>
+                  )
+                }
+              >
+                <div>
+                  <label className={labelCls} htmlFor="reversalStage">Tahap tujuan</label>
+                  <select id="reversalStage" name="stage" className={inputCls} defaultValue="negosiasi">
+                    <option value="negosiasi">Negosiasi (dibuka lagi)</option>
+                    <option value="penawaran">Penawaran (dibuka lagi)</option>
+                    {opp.stage === "menang" && <option value="kalah">Closing — Kalah (batal menang)</option>}
+                  </select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="reversalLossReason">Alasan tidak jadi (bila jadi kalah)</label>
+                  <select id="reversalLossReason" name="lossReasonId" className={inputCls} defaultValue="">
+                    <option value="">— Tidak ada —</option>
+                    {masters.lossReasons.map((r) => (
+                      <option key={r.id} value={r.id}>{r.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <ActorReasonFields users={users} reasonPlaceholder="mis. Pelanggan batal, closing salah catat" />
+              </ReversalModal>
+            </div>
+          )}
+          <AuditHistory entries={oppAudit} />
         </Card>
 
         <Card className="lg:col-span-2">
@@ -140,6 +183,19 @@ export default async function OpportunityDetailPage({ params }: { params: Promis
                       </select>
                       <button type="submit" className="rounded-lg bg-blue-800 px-2 py-1 text-xs font-semibold text-white">Simpan</button>
                     </form>
+                    {q.status === "disetujui" && (
+                      <div className="mt-1">
+                        <ReversalModal
+                          title="Koreksi penawaran — ditolak pelanggan"
+                          buttonLabel="Koreksi: ditolak"
+                          action={updateQuoteStatus}
+                          hidden={{ quoteId: q.id, status: "ditolak" }}
+                          summary={<>Penawaran {rupiah(q.amount)} yang sudah disetujui menjadi ditolak. Nilai peluang kembali ke nilai sebelum penawaran ini disetujui, konsisten di pipeline, closing, kampanye, dan laporan.</>}
+                        >
+                          <ActorReasonFields users={users} reasonPlaceholder="mis. Pelanggan menolak harga final" />
+                        </ReversalModal>
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))}

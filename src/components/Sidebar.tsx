@@ -127,6 +127,13 @@ const ICON_PATHS: Record<string, React.ReactNode> = {
       <line x1="15.41" x2="8.59" y1="6.51" y2="10.49" />
     </>
   ),
+  History: (
+    <>
+      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l4 2" />
+    </>
+  ),
   CirclePlus: (
     <>
       <circle cx="12" cy="12" r="10" />
@@ -197,6 +204,7 @@ const NAV: NavItem[] = [
       { href: "/pengaturan#data-master", label: "Data Master", icon: "Database" },
       { href: "/pengaturan#kanal-template", label: "Kanal & Template WA", icon: "Share2" },
       { href: "/pengaturan#tambah-master", label: "Tambah Data Master", icon: "CirclePlus" },
+      { href: "/pengaturan#audit-log", label: "Audit Log", icon: "History" },
     ],
   },
 ];

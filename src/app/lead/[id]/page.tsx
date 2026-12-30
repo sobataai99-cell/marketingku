@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { loadLeadDetail, loadMasters, loadUsers } from "@/lib/data";
+import { loadAuditLogs, loadLeadDetail, loadMasters, loadUsers } from "@/lib/data";
+import { ActorReasonFields, AuditHistory, ReversalModal } from "@/components/ReversalModal";
 import { Card, PageTitle, ScoreBadge, StageBadge, btnGhost, inputCls, labelCls, SubmitButton } from "@/components/ui";
 import { formatDate, rupiah, waLink } from "@/lib/format";
 import { STAGE_LABEL } from "@/lib/seed-data";
-import { addInteractionAction, addTaskAction, completeTaskAction, createOpportunityAction, updateLeadScoreAction, updateLeadStageAction } from "@/app/actions";
+import { addInteractionAction, addTaskAction, completeTaskAction, createOpportunityAction, updateLeadScoreAction, updateLeadStageAction, updateLeadStage as updateLeadStageActionResult } from "@/app/actions";
 
 export const dynamic = "force-dynamic";
 
@@ -15,11 +16,17 @@ const KIND_LABEL: Record<string, string> = {
 export default async function LeadDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const leadId = Number(id);
-  const [detail, masters, users] = await Promise.all([
-    loadLeadDetail(leadId), loadMasters(), loadUsers(),
+  const [detail, masters, users, auditLogs] = await Promise.all([
+    loadLeadDetail(leadId), loadMasters(), loadUsers(), loadAuditLogs(),
   ]);
   if (!detail) notFound();
   const { lead, interactions, tasks, opportunities, quotes } = detail;
+  const leadAudit = auditLogs.filter(
+    (a) =>
+      (a.entity === "lead" && a.entityId === lead.id) ||
+      (a.entity === "peluang" && opportunities.some((o) => o.id === a.entityId)) ||
+      (a.entity === "penawaran" && quotes.some((q) => q.id === a.entityId)),
+  );
   const templates = masters.templates.filter((t) => t.channel === "wa");
 
   return (
@@ -95,6 +102,45 @@ export default async function LeadDetailPage({ params }: { params: Promise<{ id:
               <SubmitButton label="Simpan skor" />
             </div>
           </form>
+          {(lead.stage === "menang" || lead.stage === "kalah") && (
+            <div className="mt-3 border-t border-slate-100 pt-3">
+              <ReversalModal
+                title={lead.stage === "menang" ? "Koreksi closing — buka lagi / jadikan kalah" : "Koreksi — buka lagi lead kalah"}
+                buttonLabel="Koreksi / Buka lagi"
+                action={updateLeadStageActionResult}
+                hidden={{ leadId: lead.id }}
+                summary={
+                  lead.stage === "menang" ? (
+                    <>Yang berbalik satu kali: counter menang −1, omzet kampanye{lead.campaign ? ` ${lead.campaign}` : ""} −{rupiah(lead.closingValue)}, closing sales &amp; target berkurang, ROAS menyesuaikan. Peluang yang sudah menang ikut dibuka lagi. History tetap terbaca.</>
+                  ) : (
+                    <>Lead dibuka lagi ke tahap aktif dan peluangnya ikut kembali ke pipeline. History kalah tetap terbaca di audit log.</>
+                  )
+                }
+              >
+                <div>
+                  <label className={labelCls} htmlFor="reversalStage">Tahap tujuan</label>
+                  <select id="reversalStage" name="stage" className={inputCls} defaultValue="negosiasi">
+                    <option value="negosiasi">Negosiasi (dibuka lagi)</option>
+                    <option value="penawaran">Penawaran (dibuka lagi)</option>
+                    <option value="tertarik">Tertarik (dibuka lagi)</option>
+                    {lead.stage === "menang" && <option value="kalah">Closing — Kalah (batal menang)</option>}
+                  </select>
+                </div>
+                <div>
+                  <label className={labelCls} htmlFor="reversalLossReason">Alasan tidak jadi (bila jadi kalah)</label>
+                  <select id="reversalLossReason" name="lossReasonId" className={inputCls} defaultValue="">
+                    <option value="">— Tidak ada —</option>
+                    {masters.lossReasons.map((r) => (
+                      <option key={r.id} value={r.id}>{r.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <ActorReasonFields users={users} reasonPlaceholder="mis. Pelanggan batal order, closing kemarin salah catat" />
+              </ReversalModal>
+              <AuditHistory entries={leadAudit} />
+            </div>
+          )}
+          {lead.stage !== "menang" && lead.stage !== "kalah" && <AuditHistory entries={leadAudit} />}
         </Card>
 
         <Card>

@@ -3,8 +3,19 @@
 import { revalidatePath } from "next/cache";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
+import { ensureReversalSchema } from "@/db/ensure";
 import * as schema from "@/db/schema";
 import { todayIso } from "@/lib/format";
+import {
+  checkExpenseCorrection,
+  closingValueForLead,
+  correctedTotalFor,
+  isClosedStage,
+  isStageReversal,
+  leadStageForOppStage,
+  oppStageForLeadStage,
+  oppValueAfterQuoteRejected,
+} from "@/lib/reversal";
 
 export type ActionResult = { ok: boolean; error?: string };
 
@@ -24,6 +35,34 @@ function str(v: FormDataEntryValue | null): string {
 function normWa(wa: string): string {
   const d = wa.replace(/\D/g, "");
   return d.startsWith("0") ? "62" + d.slice(1) : d;
+}
+
+/* ---- Audit log & anti dobel klik (standar pembalikan) ---- */
+
+type AuditValues = typeof schema.auditLogs.$inferInsert;
+
+function auditInsert(values: AuditValues) {
+  return db!.insert(schema.auditLogs).values(values);
+}
+
+/** Klik dobel / kirim ulang dengan kunci sama = sudah diproses, jangan ulangi. */
+async function alreadyProcessed(idempotencyKey: string): Promise<boolean> {
+  if (!db || !idempotencyKey) return false;
+  const rows = await db
+    .select({ id: schema.auditLogs.id })
+    .from(schema.auditLogs)
+    .where(eq(schema.auditLogs.idempotencyKey, idempotencyKey));
+  return rows.length > 0;
+}
+
+async function actorName(formData: FormData, fallbackUserId?: number | null): Promise<string> {
+  const actor = str(formData.get("actor"));
+  if (actor) return actor;
+  if (db && fallbackUserId) {
+    const u = (await db.select().from(schema.users).where(eq(schema.users.id, fallbackUserId)))[0];
+    if (u) return u.name;
+  }
+  return "";
 }
 
 function revalidateAll() {
@@ -187,21 +226,67 @@ export async function updateLeadStage(formData: FormData): Promise<ActionResult>
   const stage = str(formData.get("stage"));
   if (!leadId || !stage) return { ok: false, error: "Lead dan tahap wajib dipilih." };
   try {
-    const patch: Partial<typeof schema.leads.$inferInsert> = { stage };
-    if (stage === "menang" || stage === "kalah") {
-      patch.lossReasonId = num(formData.get("lossReasonId")) || null;
-      patch.lossNote = str(formData.get("lossNote"));
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
+    const lead = (await db.select().from(schema.leads).where(eq(schema.leads.id, leadId)))[0];
+    if (!lead) return { ok: false, error: "Lead tidak ditemukan." };
+    if (lead.stage === stage) return { ok: true }; // anti dobel: tidak ada yang berbalik dua kali
+    const reversal = isStageReversal(lead.stage, stage);
+    const reason = str(formData.get("reason")) || str(formData.get("lossNote"));
+    const actor = await actorName(formData, lead.ownerId);
+    if (reversal && !reason) {
+      return { ok: false, error: "Lead sudah menang/kalah — gunakan tombol Koreksi / Buka lagi dan isi alasannya." };
     }
-    await db.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId));
-    // Peluang yang masih aktif mengikuti tahap lead bila closing.
-    if (stage === "menang" || stage === "kalah") {
-      const opps = await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.leadId, leadId));
-      for (const o of opps) {
-        if (o.stage !== "menang" && o.stage !== "kalah") {
-          await db.update(schema.salesOpportunities).set({ stage, closeDate: todayIso() }).where(eq(schema.salesOpportunities.id, o.id));
+    if (reversal && !actor) return { ok: false, error: "Pelaku wajib dipilih." };
+    if (stage === "kalah" && !num(formData.get("lossReasonId")) && !reason) {
+      return { ok: false, error: "Alasan tidak jadi wajib dipilih/diisi bila lead kalah." };
+    }
+    const opps = await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.leadId, leadId));
+    // Snapshot nilai yang berbalik, dari sumber yang sama dengan laporan.
+    const reversedValue = lead.stage === "menang" ? closingValueForLead(lead, opps) : 0;
+    const patch: Partial<typeof schema.leads.$inferInsert> = { stage };
+    if (stage === "kalah") {
+      patch.lossReasonId = num(formData.get("lossReasonId")) || lead.lossReasonId;
+      patch.lossNote = str(formData.get("lossNote")) || reason;
+    } else {
+      patch.lossReasonId = null;
+      patch.lossNote = "";
+    }
+    const writes: ReturnType<typeof auditInsert>[] = [
+      db.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId)) as never,
+    ];
+    // Peluang mengikuti tahap lead dua arah — termasuk peluang yang sudah
+    // menang/kalah (dulu tertinggal, sehingga laporan sales tetap
+    // menghitung closing yang sudah dibatalkan).
+    for (const o of opps) {
+      if (isClosedStage(stage)) {
+        if (o.stage !== stage) {
+          writes.push(
+            db.update(schema.salesOpportunities)
+              .set({ stage, closeDate: todayIso(), ...(stage === "kalah" ? { lossReasonId: patch.lossReasonId, lossNote: patch.lossNote } : { lossReasonId: null, lossNote: "" }) })
+              .where(eq(schema.salesOpportunities.id, o.id)) as never,
+          );
         }
+      } else if (isClosedStage(o.stage)) {
+        writes.push(
+          db.update(schema.salesOpportunities)
+            .set({ stage: oppStageForLeadStage(stage), closeDate: "", lossReasonId: null, lossNote: "" })
+            .where(eq(schema.salesOpportunities.id, o.id)) as never,
+        );
       }
     }
+    writes.push(auditInsert({
+      entity: "lead", entityId: leadId,
+      action: reversal ? "pembalikan-tahap" : "tahap-berubah",
+      fromValue: lead.stage, toValue: stage,
+      amount: reversedValue, reason, actor,
+      detail: reversal && lead.stage === "menang"
+        ? "Counter menang, omzet kampanye, closing sales, target & ROAS berkurang satu kali."
+        : "",
+      idempotencyKey: idem || null,
+    }));
+    await db.batch(writes as never);
     revalidateAll();
     return { ok: true };
   } catch (e) {
@@ -242,6 +327,15 @@ export async function addInteraction(formData: FormData): Promise<ActionResult> 
     const lead = (await db.select().from(schema.leads).where(eq(schema.leads.id, leadId)))[0];
     if (lead && !lead.firstContactAt) {
       await db.update(schema.leads).set({ firstContactAt: todayIso(), stage: lead.stage === "baru" ? "dihubungi" : lead.stage }).where(eq(schema.leads.id, leadId));
+      if (lead.stage === "baru") {
+        await ensureReversalSchema();
+        await auditInsert({
+          entity: "lead", entityId: leadId, action: "tahap-berubah",
+          fromValue: "baru", toValue: "dihubungi",
+          actor: await actorName(formData, num(formData.get("byUserId")) || null),
+          detail: "Otomatis dari interaksi pertama.",
+        });
+      }
     }
     // Setiap interaksi wajib diakhiri "kapan dihubungi lagi?" — jadi tugas.
     const nextDate = str(formData.get("nextDate"));
@@ -299,6 +393,12 @@ export async function createOpportunity(formData: FormData): Promise<ActionResul
   const value = num(formData.get("value"));
   if (!leadId || value <= 0) return { ok: false, error: "Lead dan nilai peluang wajib diisi." };
   try {
+    await ensureReversalSchema();
+    const lead = (await db.select().from(schema.leads).where(eq(schema.leads.id, leadId)))[0];
+    if (!lead) return { ok: false, error: "Lead tidak ditemukan." };
+    if (isClosedStage(lead.stage)) {
+      return { ok: false, error: "Lead sudah menang/kalah — buka lagi lewat tombol Koreksi / Buka lagi dulu." };
+    }
     const existing = await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.leadId, leadId));
     if (existing.some((o) => o.stage !== "menang" && o.stage !== "kalah")) {
       return { ok: false, error: "Lead ini sudah punya peluang aktif." };
@@ -309,6 +409,12 @@ export async function createOpportunity(formData: FormData): Promise<ActionResul
       handedBy: str(formData.get("handedBy")) || "Admin / CRM", handedAt: todayIso(),
     });
     await db.update(schema.leads).set({ stage: "penawaran" }).where(eq(schema.leads.id, leadId));
+    await auditInsert({
+      entity: "lead", entityId: leadId, action: "tahap-berubah",
+      fromValue: lead.stage, toValue: "penawaran", amount: value,
+      actor: str(formData.get("handedBy")) || "Admin / CRM",
+      detail: "Diserahkan ke sales menjadi peluang.",
+    });
     revalidateAll();
     return { ok: true };
   } catch (e) {
@@ -322,23 +428,67 @@ export async function updateOpportunity(formData: FormData): Promise<ActionResul
   const stage = str(formData.get("stage"));
   if (!oppId || !stage) return { ok: false, error: "Peluang dan tahap wajib dipilih." };
   try {
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
     const opp = (await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.id, oppId)))[0];
     if (!opp) return { ok: false, error: "Peluang tidak ditemukan." };
-    const patch: Partial<typeof schema.salesOpportunities.$inferInsert> = {
-      stage,
-      value: num(formData.get("value"), opp.value),
-      estCloseDate: str(formData.get("estCloseDate")) || opp.estCloseDate,
-    };
-    if (stage === "menang" || stage === "kalah") {
-      patch.closeDate = todayIso();
-      patch.lossReasonId = num(formData.get("lossReasonId")) || null;
-      patch.lossNote = str(formData.get("lossNote"));
+    const value = num(formData.get("value"), opp.value);
+    const estCloseDate = str(formData.get("estCloseDate")) || opp.estCloseDate;
+    if (opp.stage === stage && opp.value === value && opp.estCloseDate === estCloseDate) {
+      return { ok: true }; // anti dobel klik
     }
-    await db.update(schema.salesOpportunities).set(patch).where(eq(schema.salesOpportunities.id, oppId));
-    await db.update(schema.leads).set({
-      stage,
-      ...(stage === "kalah" ? { lossReasonId: patch.lossReasonId, lossNote: patch.lossNote } : {}),
-    }).where(eq(schema.leads.id, opp.leadId));
+    const reversal = isStageReversal(opp.stage, stage);
+    const reason = str(formData.get("reason")) || str(formData.get("lossNote"));
+    const actor = await actorName(formData, opp.ownerId);
+    if (reversal && !reason) {
+      return { ok: false, error: "Peluang sudah menang/kalah — gunakan tombol Koreksi / Buka lagi dan isi alasannya." };
+    }
+    if (reversal && !actor) return { ok: false, error: "Pelaku wajib dipilih." };
+    if (opp.stage === "menang" && value !== opp.value && !reason) {
+      return { ok: false, error: "Mengubah nilai closing yang sudah menang wajib lewat koreksi beralasan." };
+    }
+    if (stage === "kalah" && opp.stage !== "kalah" && !num(formData.get("lossReasonId")) && !reason) {
+      return { ok: false, error: "Alasan tidak jadi wajib dipilih/diisi bila peluang kalah." };
+    }
+    const patch: Partial<typeof schema.salesOpportunities.$inferInsert> = { stage, value, estCloseDate };
+    if (isClosedStage(stage)) {
+      if (opp.stage !== stage) patch.closeDate = todayIso();
+      if (stage === "kalah") {
+        patch.lossReasonId = num(formData.get("lossReasonId")) || opp.lossReasonId;
+        patch.lossNote = str(formData.get("lossNote")) || reason;
+      } else {
+        patch.lossReasonId = null;
+        patch.lossNote = "";
+      }
+    } else {
+      patch.closeDate = "";
+      patch.lossReasonId = null;
+      patch.lossNote = "";
+    }
+    const leadStage = leadStageForOppStage(stage);
+    const writes: ReturnType<typeof auditInsert>[] = [
+      db.update(schema.salesOpportunities).set(patch).where(eq(schema.salesOpportunities.id, oppId)) as never,
+      db.update(schema.leads).set({
+        stage: leadStage,
+        ...(stage === "kalah"
+          ? { lossReasonId: patch.lossReasonId, lossNote: patch.lossNote }
+          : { lossReasonId: null, lossNote: "" }),
+      }).where(eq(schema.leads.id, opp.leadId)) as never,
+      auditInsert({
+        entity: "peluang", entityId: oppId,
+        action: reversal ? "pembalikan-tahap" : opp.stage === stage ? "koreksi-nilai" : "tahap-berubah",
+        fromValue: opp.stage === stage ? String(opp.value) : opp.stage,
+        toValue: opp.stage === stage ? String(value) : stage,
+        amount: opp.stage === "menang" ? opp.value : value,
+        reason, actor,
+        detail: reversal && opp.stage === "menang"
+          ? "Closing sales, omzet kampanye, counter menang, target & ROAS berkurang satu kali."
+          : "",
+        idempotencyKey: idem || null,
+      }),
+    ];
+    await db.batch(writes as never);
     revalidateAll();
     return { ok: true };
   } catch (e) {
@@ -372,13 +522,54 @@ export async function updateQuoteStatus(formData: FormData): Promise<ActionResul
   const status = str(formData.get("status"));
   if (!quoteId || !status) return { ok: false, error: "Penawaran dan status wajib dipilih." };
   try {
-    await db.update(schema.quotes).set({ status }).where(eq(schema.quotes.id, quoteId));
-    if (status === "disetujui") {
-      const q = (await db.select().from(schema.quotes).where(eq(schema.quotes.id, quoteId)))[0];
-      if (q) {
-        await db.update(schema.salesOpportunities).set({ value: q.amount }).where(eq(schema.salesOpportunities.id, q.opportunityId));
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
+    const q = (await db.select().from(schema.quotes).where(eq(schema.quotes.id, quoteId)))[0];
+    if (!q) return { ok: false, error: "Penawaran tidak ditemukan." };
+    if (q.status === status) return { ok: true }; // anti dobel klik
+    const opp = (await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.id, q.opportunityId)))[0];
+    const lead = opp
+      ? (await db.select().from(schema.leads).where(eq(schema.leads.id, opp.leadId)))[0]
+      : undefined;
+    const reason = str(formData.get("reason"));
+    const actor = await actorName(formData, opp?.ownerId);
+    const writes: ReturnType<typeof auditInsert>[] = [];
+    let auditAmount = q.amount;
+    let detail = "";
+    if (status === "disetujui" && opp) {
+      // Snapshot nilai peluang sebelum ditimpa nilai penawaran.
+      writes.push(
+        db.update(schema.quotes).set({ status, prevValue: opp.value }).where(eq(schema.quotes.id, quoteId)) as never,
+        db.update(schema.salesOpportunities).set({ value: q.amount }).where(eq(schema.salesOpportunities.id, opp.id)) as never,
+      );
+      detail = `Nilai peluang ${opp.value} → ${q.amount} (snapshot tersimpan).`;
+    } else if (q.status === "disetujui" && opp) {
+      // Penawaran yang sudah disetujui ditolak/dibatalkan: nilai peluang
+      // kembali, konsisten di pipeline, closing, kampanye, dan laporan.
+      if (!reason) {
+        return { ok: false, error: "Penawaran sudah disetujui — menolaknya wajib lewat tombol Koreksi beralasan." };
       }
+      if (!actor) return { ok: false, error: "Pelaku wajib dipilih." };
+      const allQuotes = await db.select().from(schema.quotes).where(eq(schema.quotes.opportunityId, opp.id));
+      const restored = oppValueAfterQuoteRejected(allQuotes, q, lead?.estValue ?? opp.value);
+      auditAmount = opp.value - restored;
+      writes.push(
+        db.update(schema.quotes).set({ status }).where(eq(schema.quotes.id, quoteId)) as never,
+        db.update(schema.salesOpportunities).set({ value: restored }).where(eq(schema.salesOpportunities.id, opp.id)) as never,
+      );
+      detail = `Nilai peluang kembali ${opp.value} → ${restored}.`;
+    } else {
+      writes.push(db.update(schema.quotes).set({ status }).where(eq(schema.quotes.id, quoteId)) as never);
     }
+    writes.push(auditInsert({
+      entity: "penawaran", entityId: quoteId,
+      action: q.status === "disetujui" && status !== "disetujui" ? "pembalikan-penawaran" : "status-penawaran",
+      fromValue: q.status, toValue: status,
+      amount: auditAmount, reason, actor, detail,
+      idempotencyKey: idem || null,
+    }));
+    await db.batch(writes as never);
     revalidateAll();
     return { ok: true };
   } catch (e) {
@@ -413,6 +604,11 @@ export async function addExpense(formData: FormData): Promise<ActionResult> {
   const amount = num(formData.get("amount"));
   if (!campaignId || amount <= 0) return { ok: false, error: "Kampanye dan jumlah biaya wajib diisi." };
   try {
+    const camp = (await db.select().from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)))[0];
+    if (!camp) return { ok: false, error: "Kampanye tidak ditemukan." };
+    if (camp.status === "dihentikan") {
+      return { ok: false, error: "Kampanye sudah dihentikan — biaya baru tidak bisa dicatat. Koreksi biaya lama tetap bisa." };
+    }
     await db.insert(schema.campaignExpenses).values({
       campaignId, kind: str(formData.get("kind")) || "lain", note: str(formData.get("note")),
       amount, date: str(formData.get("date")) || todayIso(),
@@ -421,6 +617,158 @@ export async function addExpense(formData: FormData): Promise<ActionResult> {
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : "Gagal mencatat biaya" };
+  }
+}
+
+/**
+ * Koreksi biaya kampanye lewat dokumen koreksi (standar pembalikan):
+ * baris asal tidak diubah/dihapus; baris koreksi bernilai negatif,
+ * bertanggal hari ini (periode berjalan), menunjuk baris asal, menyimpan
+ * snapshot nilai asal, beralasan + pelaku. Rapot terpakai & ROAS
+ * berkurang satu kali; total koreksi tidak boleh melebihi nilai asal.
+ */
+export async function correctExpense(formData: FormData): Promise<ActionResult> {
+  if (!db) return noDb();
+  const expenseId = num(formData.get("expenseId"));
+  const amount = num(formData.get("amount"));
+  const reason = str(formData.get("reason"));
+  if (!expenseId) return { ok: false, error: "Biaya yang dikoreksi wajib dipilih." };
+  if (!reason) return { ok: false, error: "Alasan koreksi wajib diisi." };
+  try {
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
+    const actor = await actorName(formData);
+    if (!actor) return { ok: false, error: "Pelaku wajib dipilih." };
+    const orig = (await db.select().from(schema.campaignExpenses).where(eq(schema.campaignExpenses.id, expenseId)))[0];
+    if (!orig) return { ok: false, error: "Biaya asal tidak ditemukan." };
+    if (orig.kind === "koreksi" || orig.amount <= 0) {
+      return { ok: false, error: "Dokumen koreksi tidak bisa dikoreksi lagi — koreksi baris biaya asalnya." };
+    }
+    const siblings = await db.select().from(schema.campaignExpenses).where(eq(schema.campaignExpenses.campaignId, orig.campaignId));
+    const already = correctedTotalFor(orig.id, siblings);
+    const check = checkExpenseCorrection(orig.amount, already, amount);
+    if (!check.ok) return { ok: false, error: check.error };
+    await db.batch([
+      db.insert(schema.campaignExpenses).values({
+        campaignId: orig.campaignId, kind: "koreksi",
+        note: `Koreksi biaya #${orig.id}: ${reason}`,
+        amount: -amount, date: todayIso(),
+        correctionOfId: orig.id, snapshotAmount: orig.amount,
+      }) as never,
+      auditInsert({
+        entity: "biaya", entityId: orig.id, action: "koreksi-biaya",
+        fromValue: String(orig.amount - already), toValue: String(check.remainingAfter),
+        amount, reason, actor,
+        detail: `Dokumen koreksi terhubung biaya asal #${orig.id} (snapshot Rp ${orig.amount.toLocaleString("id-ID")}); rapot terpakai & ROAS berkurang satu kali.`,
+        idempotencyKey: idem || null,
+      }),
+    ] as never);
+    revalidateAll();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Gagal mengoreksi biaya" };
+  }
+}
+
+/** Hentikan kampanye: status berubah, seluruh history tetap terbaca. */
+export async function stopCampaign(formData: FormData): Promise<ActionResult> {
+  if (!db) return noDb();
+  const campaignId = num(formData.get("campaignId"));
+  const reason = str(formData.get("reason"));
+  if (!campaignId) return { ok: false, error: "Kampanye wajib dipilih." };
+  if (!reason) return { ok: false, error: "Alasan menghentikan wajib diisi." };
+  try {
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
+    const actor = await actorName(formData);
+    if (!actor) return { ok: false, error: "Pelaku wajib dipilih." };
+    const camp = (await db.select().from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)))[0];
+    if (!camp) return { ok: false, error: "Kampanye tidak ditemukan." };
+    if (camp.status === "dihentikan") return { ok: true }; // anti dobel klik
+    await db.batch([
+      db.update(schema.campaigns).set({ status: "dihentikan" }).where(eq(schema.campaigns.id, campaignId)) as never,
+      auditInsert({
+        entity: "kampanye", entityId: campaignId, action: "kampanye-dihentikan",
+        fromValue: camp.status, toValue: "dihentikan", reason, actor,
+        detail: camp.name, idempotencyKey: idem || null,
+      }),
+    ] as never);
+    revalidateAll();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Gagal menghentikan kampanye" };
+  }
+}
+
+/** Jalankan lagi kampanye yang dihentikan (pembalikan penghentian, berlog). */
+export async function resumeCampaign(formData: FormData): Promise<ActionResult> {
+  if (!db) return noDb();
+  const campaignId = num(formData.get("campaignId"));
+  const reason = str(formData.get("reason"));
+  if (!campaignId) return { ok: false, error: "Kampanye wajib dipilih." };
+  if (!reason) return { ok: false, error: "Alasan menjalankan lagi wajib diisi." };
+  try {
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
+    const actor = await actorName(formData);
+    if (!actor) return { ok: false, error: "Pelaku wajib dipilih." };
+    const camp = (await db.select().from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)))[0];
+    if (!camp) return { ok: false, error: "Kampanye tidak ditemukan." };
+    if (camp.status === "berjalan") return { ok: true };
+    await db.batch([
+      db.update(schema.campaigns).set({ status: "berjalan" }).where(eq(schema.campaigns.id, campaignId)) as never,
+      auditInsert({
+        entity: "kampanye", entityId: campaignId, action: "kampanye-dijalankan-lagi",
+        fromValue: camp.status, toValue: "berjalan", reason, actor,
+        detail: camp.name, idempotencyKey: idem || null,
+      }),
+    ] as never);
+    revalidateAll();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Gagal menjalankan lagi kampanye" };
+  }
+}
+
+/**
+ * Hapus beneran hanya untuk kampanye yang belum berdampak apa-apa
+ * (belum ada lead, belum ada biaya). Yang sudah berdampak hanya bisa
+ * dihentikan, history-nya tetap terbaca.
+ */
+export async function deleteCampaign(formData: FormData): Promise<ActionResult> {
+  if (!db) return noDb();
+  const campaignId = num(formData.get("campaignId"));
+  const reason = str(formData.get("reason"));
+  if (!campaignId) return { ok: false, error: "Kampanye wajib dipilih." };
+  if (!reason) return { ok: false, error: "Alasan menghapus wajib diisi." };
+  try {
+    await ensureReversalSchema();
+    const idem = str(formData.get("idempotencyKey"));
+    if (await alreadyProcessed(idem)) return { ok: true };
+    const actor = await actorName(formData);
+    if (!actor) return { ok: false, error: "Pelaku wajib dipilih." };
+    const camp = (await db.select().from(schema.campaigns).where(eq(schema.campaigns.id, campaignId)))[0];
+    if (!camp) return { ok: false, error: "Kampanye tidak ditemukan." };
+    const campLeads = await db.select({ id: schema.leads.id }).from(schema.leads).where(eq(schema.leads.campaignId, campaignId));
+    const campExpenses = await db.select({ id: schema.campaignExpenses.id }).from(schema.campaignExpenses).where(eq(schema.campaignExpenses.campaignId, campaignId));
+    if (campLeads.length > 0 || campExpenses.length > 0) {
+      return { ok: false, error: "Kampanye sudah berdampak (ada lead/biaya) — tidak bisa dihapus, gunakan Hentikan." };
+    }
+    await db.batch([
+      auditInsert({
+        entity: "kampanye", entityId: campaignId, action: "kampanye-dihapus",
+        fromValue: camp.status, toValue: "dihapus", reason, actor,
+        detail: `${camp.name} (belum ada lead/biaya)`, idempotencyKey: idem || null,
+      }),
+      db.delete(schema.campaigns).where(eq(schema.campaigns.id, campaignId)) as never,
+    ] as never);
+    revalidateAll();
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : "Gagal menghapus kampanye" };
   }
 }
 
