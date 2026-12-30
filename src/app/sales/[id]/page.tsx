@@ -126,7 +126,7 @@ export default async function OpportunityDetailPage({ params }: { params: Promis
             </div>
             <div>
               <label className={labelCls} htmlFor="lossReasonId">Alasan tidak jadi (wajib bila kalah)</label>
-              <select id="lossReasonId" name="lossReasonId" className={inputCls} defaultValue="">
+              <select id="lossReasonId" name="lossReasonId" className={inputCls} defaultValue={opp.lossReasonId || ""}>
                 <option value="">— Tidak ada —</option>
                 {masters.lossReasons.map((r) => (
                   <option key={r.id} value={r.id}>{r.name}</option>
@@ -135,7 +135,7 @@ export default async function OpportunityDetailPage({ params }: { params: Promis
             </div>
             <div className="sm:col-span-2">
               <label className={labelCls} htmlFor="lossNote">Catatan alasan / negosiasi</label>
-              <input id="lossNote" name="lossNote" className={inputCls} placeholder="mis. Revisi harga sekali, pelanggan minta waktu" />
+              <input id="lossNote" name="lossNote" defaultValue={opp.lossNote} className={inputCls} placeholder="mis. Revisi harga sekali, pelanggan minta waktu" />
             </div>
             <div className="sm:col-span-2">
               <SubmitButton label="Simpan perubahan" />

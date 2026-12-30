@@ -101,6 +101,9 @@ export default async function PertumbuhanPage() {
               <li key={s.id} className="rounded-xl bg-slate-50 px-3 py-2">
                 <strong>{s.name}</strong> — {s.memberCount} kontak
                 <span className="block text-xs text-slate-500">{s.rule}</span>
+                <span className="block text-xs text-slate-500">
+                  {[s.region && `Wilayah ${s.region}`, s.score && `Skor ${s.score}`, s.stage && `Tahap ${s.stage}`, s.interest && `Minat ${s.interest}`].filter(Boolean).join(" • ") || "Semua kontak"}
+                </span>
               </li>
             ))}
           </ul>
@@ -132,9 +135,12 @@ export default async function PertumbuhanPage() {
                 <select id="stage" name="stage" className={inputCls} defaultValue="">
                   <option value="">Semua</option>
                   <option value="baru">Baru masuk</option>
+                  <option value="dihubungi">Dihubungi</option>
                   <option value="tertarik">Tertarik</option>
                   <option value="penawaran">Penawaran</option>
+                  <option value="negosiasi">Negosiasi</option>
                   <option value="menang">Menang</option>
+                  <option value="kalah">Kalah</option>
                 </select>
               </div>
               <div>

@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import { Suspense } from "react";
 import "./globals.css";
 import SidebarLoader, { SidebarSkeleton } from "@/components/SidebarLoader";
+import FormErrorBanner from "@/components/FormErrorBanner";
 
 const geistSans = Geist({ variable: "--font-geist-sans", subsets: ["latin"] });
 const geistMono = Geist_Mono({ variable: "--font-geist-mono", subsets: ["latin"] });
@@ -21,7 +22,12 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           <SidebarLoader />
         </Suspense>
         <div className="pb-16 lg:pb-0 lg:pl-64">
-          <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:py-8">{children}</main>
+          <main className="mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 lg:py-8">
+            <Suspense fallback={null}>
+              <FormErrorBanner />
+            </Suspense>
+            {children}
+          </main>
           <footer className="mx-auto w-full max-w-6xl px-4 pb-8 text-center text-xs leading-relaxed text-slate-400 sm:px-6">
             <p className="font-semibold text-slate-500">by Rancang Alur — Rancang Sistem Sesuai Alurmu</p>
             <p className="mt-1">

@@ -77,12 +77,16 @@ export default async function LeadDetailPage({ params }: { params: Promise<{ id:
             </div>
             <div>
               <label className={labelCls} htmlFor="lossReasonId">Alasan tidak jadi (wajib bila kalah)</label>
-              <select id="lossReasonId" name="lossReasonId" className={inputCls} defaultValue="">
+              <select id="lossReasonId" name="lossReasonId" className={inputCls} defaultValue={lead.lossReasonId || ""}>
                 <option value="">— Tidak ada —</option>
                 {masters.lossReasons.map((r) => (
                   <option key={r.id} value={r.id}>{r.name}</option>
                 ))}
               </select>
+            </div>
+            <div>
+              <label className={labelCls} htmlFor="lossNote">Catatan alasan / negosiasi</label>
+              <input id="lossNote" name="lossNote" defaultValue={lead.lossNote} className={inputCls} placeholder="mis. Minta revisi harga, keputusan minggu depan" />
             </div>
             <div>
               <SubmitButton label="Simpan tahap" />
@@ -164,7 +168,7 @@ export default async function LeadDetailPage({ params }: { params: Promise<{ id:
           {quotes.length > 0 && (
             <p className="text-sm text-slate-500">{quotes.length} penawaran tercatat untuk peluang ini.</p>
           )}
-          {!lead.hasOpportunity && lead.stage !== "menang" && lead.stage !== "kalah" && (
+          {!opportunities.some((o) => o.stage !== "menang" && o.stage !== "kalah") && lead.stage !== "menang" && lead.stage !== "kalah" && (
             <form action={createOpportunityAction} className="mt-3 grid gap-3 border-t border-slate-100 pt-3">
               <input type="hidden" name="leadId" value={lead.id} />
               <input type="hidden" name="handedBy" value={lead.owner} />

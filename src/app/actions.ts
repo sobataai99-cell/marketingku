@@ -1,6 +1,8 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { ensureReversalSchema } from "@/db/ensure";
@@ -116,6 +118,19 @@ export async function addLead(formData: FormData): Promise<ActionResult> {
     const regionId = await regionIdByName(str(formData.get("region")));
     const companyId = await companyIdByName(company, regionId);
     let contactId = await contactIdByWa(wa);
+    if (contactId) {
+      // Nomor sama = kartu lama dipakai lagi (anti-duplikat), TAPI isian
+      // kontak yang baru diketik tidak boleh hilang diam-diam: yang terisi
+      // memperbarui kartu lama, yang kosong tidak menimpa data lama.
+      const patch: Partial<typeof schema.contacts.$inferInsert> = { name };
+      if (companyId) patch.companyId = companyId;
+      if (str(formData.get("email"))) patch.email = str(formData.get("email"));
+      if (regionId) patch.regionId = regionId;
+      if (str(formData.get("interest"))) patch.interest = str(formData.get("interest"));
+      if (str(formData.get("address"))) patch.address = str(formData.get("address"));
+      if (str(formData.get("tags"))) patch.tags = str(formData.get("tags"));
+      await db.update(schema.contacts).set(patch).where(eq(schema.contacts.id, contactId));
+    }
     if (!contactId) {
       const rows = await db
         .insert(schema.contacts)
@@ -165,7 +180,27 @@ export async function importLeads(formData: FormData): Promise<ActionResult> {
     const text = await file.text();
     const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     if (lines.length < 2) return { ok: false, error: "File kosong atau hanya berisi judul kolom." };
-    const split = (line: string) => line.split(/[,;]/).map((s) => s.trim().replace(/^"|"$/g, ""));
+    // Pemisah ditentukan dari baris judul (; khas Excel Indonesia, atau ,).
+    // Nilai dalam tanda kutip boleh mengandung pemisah, mis. "PT Maju, Jaya"
+    // — dulu terpotong dan menggeser semua kolom sesudahnya.
+    const delim = lines[0].includes(";") && !lines[0].includes(",") ? ";" : ",";
+    const split = (line: string) => {
+      const out: string[] = [];
+      let cur = "";
+      let quoted = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quoted) {
+          if (ch === '"' && line[i + 1] === '"') { cur += '"'; i++; }
+          else if (ch === '"') quoted = false;
+          else cur += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === delim) { out.push(cur.trim()); cur = ""; }
+        else cur += ch;
+      }
+      out.push(cur.trim());
+      return out;
+    };
     const head = split(lines[0]).map((h) => h.toLowerCase());
     const idx = (name: string) => head.findIndex((h) => h.includes(name));
     const iName = idx("nama") === -1 ? 0 : idx("nama");
@@ -231,28 +266,58 @@ export async function updateLeadStage(formData: FormData): Promise<ActionResult>
     if (await alreadyProcessed(idem)) return { ok: true };
     const lead = (await db.select().from(schema.leads).where(eq(schema.leads.id, leadId)))[0];
     if (!lead) return { ok: false, error: "Lead tidak ditemukan." };
-    if (lead.stage === stage) return { ok: true }; // anti dobel: tidak ada yang berbalik dua kali
     const reversal = isStageReversal(lead.stage, stage);
     const reason = str(formData.get("reason")) || str(formData.get("lossNote"));
     const actor = await actorName(formData, lead.ownerId);
+    // Alasan + catatan yang diminta form. Catatan berlaku di tahap apa pun
+    // (catatan negosiasi), alasan hanya saat kalah. Form tanpa kolom catatan
+    // (pop-up koreksi) tidak menimpa catatan dengan kosong, kecuali membuka
+    // lagi lead kalah/menang memang membersihkannya.
+    const lossReasonId = stage === "kalah" ? num(formData.get("lossReasonId")) || lead.lossReasonId : null;
+    const lossNote = formData.has("lossNote")
+      ? str(formData.get("lossNote"))
+      : stage === "kalah"
+        ? reason || lead.lossNote
+        : "";
+    if (lead.stage === stage) {
+      // Tahap sama bukan berarti tidak ada yang disimpan: mengganti alasan /
+      // catatan kalah tanpa mengganti tahap harus tetap tersimpan.
+      if (lead.lossReasonId === lossReasonId && lead.lossNote === lossNote) return { ok: true };
+      if (stage === "kalah" && !lossReasonId && !lossNote) {
+        return { ok: false, error: "Alasan tidak jadi wajib dipilih/diisi bila lead kalah." };
+      }
+      const sameOpps = await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.leadId, leadId));
+      const sameWrites: ReturnType<typeof auditInsert>[] = [
+        db.update(schema.leads).set({ lossReasonId, lossNote }).where(eq(schema.leads.id, leadId)) as never,
+      ];
+      for (const o of sameOpps) {
+        if (o.stage === stage && (o.lossReasonId !== lossReasonId || o.lossNote !== lossNote)) {
+          sameWrites.push(
+            db.update(schema.salesOpportunities).set({ lossReasonId, lossNote }).where(eq(schema.salesOpportunities.id, o.id)) as never,
+          );
+        }
+      }
+      sameWrites.push(auditInsert({
+        entity: "lead", entityId: leadId, action: "tahap-berubah",
+        fromValue: stage, toValue: stage, reason: lossNote, actor,
+        detail: "Alasan/catatan diperbarui tanpa mengganti tahap.",
+        idempotencyKey: idem || null,
+      }));
+      await db.batch(sameWrites as never);
+      revalidateAll();
+      return { ok: true };
+    }
     if (reversal && !reason) {
       return { ok: false, error: "Lead sudah menang/kalah — gunakan tombol Koreksi / Buka lagi dan isi alasannya." };
     }
     if (reversal && !actor) return { ok: false, error: "Pelaku wajib dipilih." };
-    if (stage === "kalah" && !num(formData.get("lossReasonId")) && !reason) {
+    if (stage === "kalah" && !lossReasonId && !lossNote) {
       return { ok: false, error: "Alasan tidak jadi wajib dipilih/diisi bila lead kalah." };
     }
     const opps = await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.leadId, leadId));
     // Snapshot nilai yang berbalik, dari sumber yang sama dengan laporan.
     const reversedValue = lead.stage === "menang" ? closingValueForLead(lead, opps) : 0;
-    const patch: Partial<typeof schema.leads.$inferInsert> = { stage };
-    if (stage === "kalah") {
-      patch.lossReasonId = num(formData.get("lossReasonId")) || lead.lossReasonId;
-      patch.lossNote = str(formData.get("lossNote")) || reason;
-    } else {
-      patch.lossReasonId = null;
-      patch.lossNote = "";
-    }
+    const patch: Partial<typeof schema.leads.$inferInsert> = { stage, lossReasonId, lossNote };
     const writes: ReturnType<typeof auditInsert>[] = [
       db.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId)) as never,
     ];
@@ -261,10 +326,13 @@ export async function updateLeadStage(formData: FormData): Promise<ActionResult>
     // menghitung closing yang sudah dibatalkan).
     for (const o of opps) {
       if (isClosedStage(stage)) {
-        if (o.stage !== stage) {
+        const oppLoss = stage === "kalah"
+          ? { lossReasonId: patch.lossReasonId, lossNote: patch.lossNote }
+          : { lossReasonId: null, lossNote: patch.lossNote };
+        if (o.stage !== stage || o.lossReasonId !== oppLoss.lossReasonId || o.lossNote !== oppLoss.lossNote) {
           writes.push(
             db.update(schema.salesOpportunities)
-              .set({ stage, closeDate: todayIso(), ...(stage === "kalah" ? { lossReasonId: patch.lossReasonId, lossNote: patch.lossNote } : { lossReasonId: null, lossNote: "" }) })
+              .set({ stage, ...(o.stage !== stage ? { closeDate: todayIso() } : {}), ...oppLoss })
               .where(eq(schema.salesOpportunities.id, o.id)) as never,
           );
         }
@@ -315,6 +383,9 @@ export async function addInteraction(formData: FormData): Promise<ActionResult> 
   const leadId = num(formData.get("leadId"));
   const result = str(formData.get("result"));
   if (!leadId || !result) return { ok: false, error: "Lead dan hasil interaksi wajib diisi." };
+  if (str(formData.get("nextTitle")) && !str(formData.get("nextDate"))) {
+    return { ok: false, error: "Judul tugas follow-up terisi tapi tanggalnya kosong — isi tanggal \"kapan dihubungi lagi\" supaya tugasnya tersimpan." };
+  }
   try {
     await db.insert(schema.interactions).values({
       leadId,
@@ -406,13 +477,13 @@ export async function createOpportunity(formData: FormData): Promise<ActionResul
     await db.insert(schema.salesOpportunities).values({
       leadId, ownerId: num(formData.get("ownerId")) || null, stage: "baru", value,
       estCloseDate: str(formData.get("estCloseDate")),
-      handedBy: str(formData.get("handedBy")) || "Admin / CRM", handedAt: todayIso(),
+      handedBy: str(formData.get("handedBy")) && str(formData.get("handedBy")) !== "—" ? str(formData.get("handedBy")) : "Admin / CRM", handedAt: todayIso(),
     });
     await db.update(schema.leads).set({ stage: "penawaran" }).where(eq(schema.leads.id, leadId));
     await auditInsert({
       entity: "lead", entityId: leadId, action: "tahap-berubah",
       fromValue: lead.stage, toValue: "penawaran", amount: value,
-      actor: str(formData.get("handedBy")) || "Admin / CRM",
+      actor: str(formData.get("handedBy")) && str(formData.get("handedBy")) !== "—" ? str(formData.get("handedBy")) : "Admin / CRM",
       detail: "Diserahkan ke sales menjadi peluang.",
     });
     revalidateAll();
@@ -433,14 +504,27 @@ export async function updateOpportunity(formData: FormData): Promise<ActionResul
     if (await alreadyProcessed(idem)) return { ok: true };
     const opp = (await db.select().from(schema.salesOpportunities).where(eq(schema.salesOpportunities.id, oppId)))[0];
     if (!opp) return { ok: false, error: "Peluang tidak ditemukan." };
-    const value = num(formData.get("value"), opp.value);
-    const estCloseDate = str(formData.get("estCloseDate")) || opp.estCloseDate;
-    if (opp.stage === stage && opp.value === value && opp.estCloseDate === estCloseDate) {
-      return { ok: true }; // anti dobel klik
-    }
+    const value = formData.has("value") ? num(formData.get("value"), opp.value) : opp.value;
+    // Kolom tanggal yang dikosongkan memang harus kosong tersimpan; hanya
+    // form tanpa kolom itu (pop-up koreksi) yang mempertahankan nilai lama.
+    const estCloseDate = formData.has("estCloseDate") ? str(formData.get("estCloseDate")) : opp.estCloseDate;
     const reversal = isStageReversal(opp.stage, stage);
     const reason = str(formData.get("reason")) || str(formData.get("lossNote"));
     const actor = await actorName(formData, opp.ownerId);
+    // Catatan berlaku di tahap apa pun (catatan negosiasi), alasan hanya
+    // saat kalah. Dulu catatan di luar tahap kalah dibuang diam-diam.
+    const lossReasonId = stage === "kalah" ? num(formData.get("lossReasonId")) || opp.lossReasonId : null;
+    const lossNote = formData.has("lossNote")
+      ? str(formData.get("lossNote"))
+      : stage === "kalah"
+        ? reason || opp.lossNote
+        : "";
+    if (
+      opp.stage === stage && opp.value === value && opp.estCloseDate === estCloseDate &&
+      opp.lossReasonId === lossReasonId && opp.lossNote === lossNote
+    ) {
+      return { ok: true }; // anti dobel klik — hanya bila benar-benar tidak ada yang berubah
+    }
     if (reversal && !reason) {
       return { ok: false, error: "Peluang sudah menang/kalah — gunakan tombol Koreksi / Buka lagi dan isi alasannya." };
     }
@@ -448,32 +532,22 @@ export async function updateOpportunity(formData: FormData): Promise<ActionResul
     if (opp.stage === "menang" && value !== opp.value && !reason) {
       return { ok: false, error: "Mengubah nilai closing yang sudah menang wajib lewat koreksi beralasan." };
     }
-    if (stage === "kalah" && opp.stage !== "kalah" && !num(formData.get("lossReasonId")) && !reason) {
+    if (stage === "kalah" && !lossReasonId && !lossNote) {
       return { ok: false, error: "Alasan tidak jadi wajib dipilih/diisi bila peluang kalah." };
     }
-    const patch: Partial<typeof schema.salesOpportunities.$inferInsert> = { stage, value, estCloseDate };
+    const patch: Partial<typeof schema.salesOpportunities.$inferInsert> = { stage, value, estCloseDate, lossReasonId, lossNote };
     if (isClosedStage(stage)) {
       if (opp.stage !== stage) patch.closeDate = todayIso();
-      if (stage === "kalah") {
-        patch.lossReasonId = num(formData.get("lossReasonId")) || opp.lossReasonId;
-        patch.lossNote = str(formData.get("lossNote")) || reason;
-      } else {
-        patch.lossReasonId = null;
-        patch.lossNote = "";
-      }
     } else {
       patch.closeDate = "";
-      patch.lossReasonId = null;
-      patch.lossNote = "";
     }
     const leadStage = leadStageForOppStage(stage);
     const writes: ReturnType<typeof auditInsert>[] = [
       db.update(schema.salesOpportunities).set(patch).where(eq(schema.salesOpportunities.id, oppId)) as never,
       db.update(schema.leads).set({
         stage: leadStage,
-        ...(stage === "kalah"
-          ? { lossReasonId: patch.lossReasonId, lossNote: patch.lossNote }
-          : { lossReasonId: null, lossNote: "" }),
+        lossReasonId: patch.lossReasonId,
+        lossNote: patch.lossNote,
       }).where(eq(schema.leads.id, opp.leadId)) as never,
       auditInsert({
         entity: "peluang", entityId: oppId,
@@ -819,10 +893,22 @@ export async function addMaster(formData: FormData): Promise<ActionResult> {
   const name = str(formData.get("name"));
   if (!kind || !name) return { ok: false, error: "Jenis dan nama wajib diisi." };
   try {
-    if (kind === "kanal") await db.insert(schema.channels).values({ name, kind: str(formData.get("sub")) || "digital" });
-    else if (kind === "wilayah") await db.insert(schema.regions).values({ name });
-    else if (kind === "alasan") await db.insert(schema.lossReasons).values({ name });
-    else if (kind === "template") {
+    if (kind === "kanal") {
+      const ada = await db.select().from(schema.channels).where(eq(schema.channels.name, name));
+      if (ada.length) return { ok: false, error: `Kanal "${name}" sudah ada — tidak disimpan dobel.` };
+      await db.insert(schema.channels).values({ name, kind: str(formData.get("sub")) || "digital" });
+    } else if (kind === "wilayah") {
+      const ada = await db.select().from(schema.regions).where(eq(schema.regions.name, name));
+      if (ada.length) return { ok: false, error: `Wilayah "${name}" sudah ada — tidak disimpan dobel.` };
+      await db.insert(schema.regions).values({ name });
+    } else if (kind === "alasan") {
+      const ada = await db.select().from(schema.lossReasons).where(eq(schema.lossReasons.name, name));
+      if (ada.length) return { ok: false, error: `Alasan "${name}" sudah ada — tidak disimpan dobel.` };
+      await db.insert(schema.lossReasons).values({ name });
+    } else if (kind === "template") {
+      if (!str(formData.get("body"))) {
+        return { ok: false, error: "Isi template wajib diisi bila jenis = template pesan WA." };
+      }
       await db.insert(schema.messageTemplates).values({ name, channel: "wa", body: str(formData.get("body")) });
     } else return { ok: false, error: "Jenis data master tidak dikenal." };
     revalidateAll();
@@ -834,10 +920,21 @@ export async function addMaster(formData: FormData): Promise<ActionResult> {
 
 /* ------------------------- Pembungkus void untuk form -------------------------
  * Form di halaman memakai Server Action yang mengembalikan void (pola
- * OperationKu). Hasil { ok, error } tetap dicatat di server.
+ * OperationKu). Gagal simpan TIDAK boleh ditelan diam-diam (pengguna
+ * mengira tersimpan padahal tidak): pengguna dikembalikan ke halaman asal
+ * dengan pesan error yang tampil di atas halaman (FormErrorBanner).
  */
 async function wrap(fn: (f: FormData) => Promise<ActionResult>, formData: FormData): Promise<void> {
-  await fn(formData);
+  const res = await fn(formData);
+  if (res.ok) return;
+  const message = res.error || "Gagal menyimpan — coba lagi.";
+  const referer = (await headers()).get("referer");
+  if (referer) {
+    const url = new URL(referer);
+    url.searchParams.set("formError", message);
+    redirect(url.pathname + url.search);
+  }
+  throw new Error(message);
 }
 
 export async function addLeadAction(formData: FormData): Promise<void> { await wrap(addLead, formData); }

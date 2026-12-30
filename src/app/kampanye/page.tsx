@@ -58,7 +58,7 @@ export default async function KampanyePage() {
               </dd>
               <dt className="text-slate-500">Closing</dt>
               <dd className="font-semibold">
-                {c.closingCount} <span className="font-normal text-slate-500">(nilai {rupiah(c.closingValue)})</span>
+                {c.closingCount} <span className="font-normal text-slate-500">(target {c.targetClosings} • nilai {rupiah(c.closingValue)} dari target {rupiah(c.targetValue)})</span>
               </dd>
             </dl>
             <Link href={`/kampanye/${c.id}`} className="mt-3 inline-block text-sm font-semibold text-blue-800 underline">

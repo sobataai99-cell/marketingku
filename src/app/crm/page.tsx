@@ -125,6 +125,9 @@ export default async function CrmPage() {
                 <li key={s.id} className="rounded-xl bg-slate-50 px-3 py-2">
                   <strong>{s.name}</strong> — {s.memberCount} kontak
                   <span className="block text-xs text-slate-500">{s.rule}</span>
+                  <span className="block text-xs text-slate-500">
+                    {[s.region && `Wilayah ${s.region}`, s.score && `Skor ${s.score}`, s.stage && `Tahap ${s.stage}`, s.interest && `Minat ${s.interest}`].filter(Boolean).join(" • ") || "Semua kontak"}
+                  </span>
                 </li>
               ))}
             </ul>

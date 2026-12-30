@@ -72,7 +72,7 @@ export default async function KampanyeDetailPage({ params }: { params: Promise<{
         <StatCard tone="blue" label="Biaya nyata" value={rupiah(campaign.spent)} sub={`Anggaran ${rupiah(campaign.budget)}`} />
         <StatCard tone="green" label="Lead masuk" value={campaign.leadCount} sub={`Target ${campaign.targetLeads}`} />
         <StatCard tone="orange" label="Biaya per lead" value={rupiah(biayaPerLead)} sub="Total biaya dibagi lead masuk" />
-        <StatCard tone="blue" label="Biaya per closing" value={campaign.closingCount ? rupiah(biayaPerClosing) : "—"} sub={`${campaign.closingCount} closing • nilai ${rupiah(campaign.closingValue)} • ROAS ${campaign.spent ? campaign.roas.toFixed(2).replace(".", ",") + "x" : "—"}`} />
+        <StatCard tone="blue" label="Biaya per closing" value={campaign.closingCount ? rupiah(biayaPerClosing) : "—"} sub={`${campaign.closingCount} closing (target ${campaign.targetClosings}) • nilai ${rupiah(campaign.closingValue)} dari target ${rupiah(campaign.targetValue)} • ROAS ${campaign.spent ? campaign.roas.toFixed(2).replace(".", ",") + "x" : "—"}`} />
       </div>
 
       <div className="grid gap-4 lg:grid-cols-2">

@@ -58,6 +58,7 @@ export type LeadView = {
   email: string; region: string; interest: string; channel: string; campaign: string;
   entry: string; stage: Stage; score: Score; owner: string; ownerId: number;
   need: string; estQty: number; estValue: number; closingValue: number; enteredAt: string;
+  lossReasonId: number; lossNote: string;
   firstContactAt: string; daysWaiting: number | null; interactionCount: number;
   lastInteraction: string; hasOpportunity: boolean;
 };
@@ -67,6 +68,7 @@ export type TaskView = { id: number; leadId: number; contactName: string; owner:
 export type OpportunityView = {
   id: number; leadId: number; contactName: string; company: string; owner: string;
   stage: Stage; value: number; estCloseDate: string; closeDate: string;
+  lossReasonId: number; lossNote: string;
   handedBy: string; handedAt: string; quoteCount: number; latestQuoteStatus: string;
 };
 export type QuoteView = { id: number; opportunityId: number; leadContact: string; version: number; title: string; amount: number; detail: string; status: string; date: string };
@@ -138,7 +140,7 @@ function seedLeads(): LeadView[] {
       enteredAt: l.enteredAt,
       firstContactAt: l.firstContactAt,
       daysWaiting: l.firstContactAt ? null : daysSince(l.enteredAt),
-      interactionCount: ints.length,
+      lossReasonId: 0, lossNote: "", interactionCount: ints.length,
       lastInteraction: ints.length ? ints[ints.length - 1].date : "",
       hasOpportunity: hasOpp,
     };
@@ -171,7 +173,7 @@ function seedOpportunities(): OpportunityView[] {
     return {
       id: i + 1, leadId: lead.id, contactName: lead.contactName, company: lead.company,
       owner: o.owner, stage: o.stage, value: o.value, estCloseDate: o.estCloseDate,
-      closeDate: o.closeDate, handedBy: o.handedBy, handedAt: o.handedAt,
+      closeDate: o.closeDate, lossReasonId: 0, lossNote: "", handedBy: o.handedBy, handedAt: o.handedAt,
       quoteCount: quotes.length, latestQuoteStatus: quotes.length ? quotes[quotes.length - 1].status : "—",
     };
   });
@@ -313,6 +315,7 @@ export async function loadLeads(): Promise<LeadView[]> {
       owner: users.find((u) => u.id === l.ownerId)?.name ?? "—", ownerId: l.ownerId ?? 0,
       need: l.need, estQty: l.estQty, estValue: l.estValue,
       closingValue: closingValueForLead(l, opps), enteredAt: l.enteredAt,
+      lossReasonId: l.lossReasonId ?? 0, lossNote: l.lossNote,
       firstContactAt: l.firstContactAt,
       daysWaiting: l.firstContactAt ? null : daysSince(l.enteredAt),
       interactionCount: ints.length,
@@ -381,7 +384,7 @@ export async function loadOpportunities(): Promise<OpportunityView[]> {
       id: o.id, leadId: o.leadId, contactName: lead?.contactName ?? "—",
       company: lead?.company ?? "—", owner: users.find((u) => u.id === o.ownerId)?.name ?? "—",
       stage: o.stage as Stage, value: o.value, estCloseDate: o.estCloseDate,
-      closeDate: o.closeDate, handedBy: o.handedBy, handedAt: o.handedAt,
+      closeDate: o.closeDate, lossReasonId: o.lossReasonId ?? 0, lossNote: o.lossNote, handedBy: o.handedBy, handedAt: o.handedAt,
       quoteCount: qs.length, latestQuoteStatus: qs.length ? qs[qs.length - 1].status : "—",
     };
   });
@@ -404,18 +407,27 @@ export async function loadQuotes(): Promise<QuoteView[]> {
 
 export async function loadSegments(): Promise<SegmentView[]> {
   if (!db) return seedSegments();
-  const rows = await db.select().from(schema.segments).orderBy(asc(schema.segments.id));
+  const [rows, regions] = await Promise.all([
+    db.select().from(schema.segments).orderBy(asc(schema.segments.id)),
+    db.select().from(schema.regions),
+  ]);
   const leads = await loadLeads();
-  return rows.map((s) => ({
-    id: s.id, name: s.name, rule: s.rule, region: "",
-    score: s.score, stage: s.stage, interest: s.interest,
-    memberCount: leads.filter((l) => {
-      if (s.score && l.score !== s.score) return false;
-      if (s.stage && l.stage !== s.stage) return false;
-      if (s.interest && !l.interest.toLowerCase().includes("box")) return false;
-      return true;
-    }).length,
-  }));
+  return rows.map((s) => {
+    const region = regions.find((r) => r.id === s.regionId)?.name ?? "";
+    return {
+      id: s.id, name: s.name, rule: s.rule, region,
+      score: s.score, stage: s.stage, interest: s.interest,
+      memberCount: leads.filter((l) => {
+        if (region && l.region !== region) return false;
+        if (s.score && l.score !== s.score) return false;
+        if (s.stage && l.stage !== s.stage) return false;
+        // Minat segmen harus benar-benar menyaring: dulu asal terisi apa pun,
+        // yang dicari selalu kata "box" — minat lain tidak pernah berpengaruh.
+        if (s.interest && !l.interest.toLowerCase().includes(s.interest.toLowerCase())) return false;
+        return true;
+      }).length,
+    };
+  });
 }
 
 export async function loadSyncLogs(): Promise<SyncLogView[]> {
