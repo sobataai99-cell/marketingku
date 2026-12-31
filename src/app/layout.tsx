@@ -28,7 +28,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </Suspense>
             {children}
           </main>
-          <footer className="mx-auto w-full max-w-6xl px-4 pb-8 text-center text-xs leading-relaxed text-slate-400 sm:px-6">
+          <footer className="print:hidden mx-auto w-full max-w-6xl px-4 pb-8 text-center text-xs leading-relaxed text-slate-400 sm:px-6">
             <p className="font-semibold text-slate-500">by Rancang Alur — Rancang Sistem Sesuai Alurmu</p>
             <p className="mt-1">
               MarketingKu Tahap 1 — data contoh awal ditandai sebagai contoh. Semua data tersimpan di
